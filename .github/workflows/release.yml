@@ -14,6 +14,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v5
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Build Universal app
         env:
           VERSION_TAG: ${{ github.ref_name }}
@@ -40,20 +44,9 @@ jobs:
           swiftc -parse-as-library Scripts/MakeDiskImageIcon.swift -o "$ICON_TOOL"
           "$ICON_TOOL" "$ICON"
 
-          DMG_SOURCE="$RUNNER_TEMP/BellSchedule-dmg-source"
-          DMG_RW="$RUNNER_TEMP/BellSchedule-rw.dmg"
-          MOUNT_POINT="$RUNNER_TEMP/BellSchedule-dmg-mount"
-          mkdir -p "$DMG_SOURCE" "$MOUNT_POINT"
-          ditto "$APP" "$DMG_SOURCE/BellSchedule.app"
-          cp "$ICON" "$DMG_SOURCE/.VolumeIcon.icns"
-          hdiutil create \
-            -volname "Bell Schedule $VERSION" \
-            -srcfolder "$DMG_SOURCE" \
-            -ov -format UDRW "$DMG_RW"
-          hdiutil attach "$DMG_RW" -readwrite -nobrowse -mountpoint "$MOUNT_POINT"
-          "$(xcrun --find SetFile)" -a C "$MOUNT_POINT"
-          hdiutil detach "$MOUNT_POINT"
-          hdiutil convert "$DMG_RW" -format UDZO -ov -o BellSchedule.dmg
+          python -m pip install dmgbuild==1.6.7
+          swift Scripts/InstallerBackground.swift "$RUNNER_TEMP/Install.png"
+          dmgbuild -s Scripts/Installer.py -D app="$APP" -D icon="$ICON" -D background="$RUNNER_TEMP/Install.png" "Bell Schedule $VERSION" BellSchedule.dmg
           "$ICON_TOOL" "$ICON" --set BellSchedule.dmg
 
       - name: Publish GitHub release
