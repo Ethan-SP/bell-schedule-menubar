@@ -45,8 +45,9 @@ jobs:
           "$ICON_TOOL" "$ICON"
 
           python -m pip install dmgbuild==1.6.7
-          swift Scripts/InstallerBackground.swift "$RUNNER_TEMP/Install.png"
-          dmgbuild -s Scripts/Installer.py -D app="$APP" -D icon="$ICON" -D background="$RUNNER_TEMP/Install.png" "Bell Schedule $VERSION" BellSchedule.dmg
+          swift Scripts/InstallerBackground.swift "$RUNNER_TEMP/Install"
+          tiffutil -cathidpicheck "$RUNNER_TEMP/Install.tiff" "$RUNNER_TEMP/Install@2x.tiff" -out "$RUNNER_TEMP/Background.tiff"
+          dmgbuild -s Scripts/Installer.py -D app="$APP" -D icon="$ICON" -D background="$RUNNER_TEMP/Background.tiff" "Bell Schedule $VERSION" BellSchedule.dmg
           "$ICON_TOOL" "$ICON" --set BellSchedule.dmg
 
       - name: Publish GitHub release
