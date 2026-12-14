@@ -21,9 +21,21 @@ enum Launcher {
         if #available(macOS 13, *) {
             BellScheduleApp.main()
         } else {
-            let controller = LegacyMenu()
-            withExtendedLifetime(controller) { NSApplication.shared.run() }
+            let app = NSApplication.shared
+            let delegate = LegacyDelegate()
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
         }
+    }
+}
+
+// Wait for AppKit to finish launching before creating status items or SwiftUI hosts.
+@MainActor
+private final class LegacyDelegate: NSObject, NSApplicationDelegate {
+    private var menu: LegacyMenu?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        menu = LegacyMenu()
     }
 }
 
