@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 import AppKit
+import UserNotifications
 
 private enum AppDefaults {
     static let endpoint = "https://tools.npa.school/BellSchedule/api/v1/status"
@@ -71,6 +72,37 @@ private struct PeriodInfo: Decodable {
     let end: String
 }
 
+private final class ClassAlerts: NSObject, UNUserNotificationCenterDelegate {
+    private let defaults = UserDefaults.standard
+    private var lastKey = UserDefaults.standard.string(forKey: "lastClassAlert")
+    private let center = UNUserNotificationCenter.current()
+
+    override init() {
+        super.init()
+        center.delegate = self
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completion([.banner, .list])
+    }
+
+    func notify(_ period: PeriodInfo, school: String, day: String, seconds: Int) {
+        // A single persisted key covers repeated polls and relaunches within this class.
+        let key = "\(day)|\(school)|\(period.start)|\(period.end)"
+        guard key != lastKey else { return }
+        lastKey = key
+        defaults.set(key, forKey: "lastClassAlert")
+        let content = UNMutableNotificationContent()
+        content.title = seconds >= 295 ? "5 minutes left" : "Less than 5 minutes left"
+        content.body = "\(period.name) ends at \(period.end)."
+        center.add(UNNotificationRequest(identifier: "class-ending", content: content, trigger: nil)) { error in
+            if error != nil { NSLog("Bell Schedule could not deliver the class reminder.") }
+        }
+    }
+}
+
 @MainActor
 private final class ScheduleModel: ObservableObject {
     @AppStorage("apiEndpoint") var apiEndpoint = AppDefaults.endpoint
@@ -88,6 +120,18 @@ private final class ScheduleModel: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var lastResponseAt: Date?
+    private lazy var alerts = ClassAlerts()
+    private var apiDay = ""
+    @AppStorage("classAlertsEnabled") var alertsEnabled = false
+
+    private func checkAlert() {
+        guard alertsEnabled, isInClass, let period = school?.current_period,
+              let seconds = remainingSeconds, (1...300).contains(seconds) else { return }
+        let manual = scheduleSource == "manual"
+        let day = manual ? String(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970) : apiDay
+        alerts.notify(period, school: school?.school ?? schoolID, day: day, seconds: seconds)
+    }
+
     private var initialRemaining = 0
 
     var manualPeriods: [ManualPeriod] {
@@ -139,6 +183,8 @@ private final class ScheduleModel: ObservableObject {
             guard let selected = decoded.schedules.first(where: { $0.school == schoolID }) else {
                 throw ScheduleError.schoolMissing
             }
+            guard scheduleSource == "api", url.absoluteString == apiEndpoint else { return }
+            apiDay = decoded.date
             school = selected
             lastSynced = Date()
             lastResponseAt = Date()
@@ -249,6 +295,7 @@ private final class ScheduleModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { break }
                 self?.tick()
+                self?.checkAlert()
             }
         }
     }
@@ -263,7 +310,7 @@ private final class ScheduleModel: ObservableObject {
         remainingSeconds = max(0, initialRemaining - elapsed)
         if let period = school?.current_period,
            let start = Self.minutes(period.start), let end = Self.minutes(period.end), end > start {
-            let duration = end - start
+            let duration = (end - start) * 60
             progress = min(1, max(0, Double(duration - (remainingSeconds ?? remaining)) / Double(duration)))
         }
     }
@@ -434,6 +481,8 @@ private struct MenuContent: View {
 private struct SettingsView: View {
     @ObservedObject var model: ScheduleModel
     @Environment(\.dismiss) private var dismiss
+    @State private var wantsAlerts: Bool
+    @State private var saving = false
     @State private var endpoint: String
     @State private var validationMessage: String?
     @State private var source: String
@@ -442,6 +491,7 @@ private struct SettingsView: View {
 
     init(model: ScheduleModel) {
         self.model = model
+        _wantsAlerts = State(initialValue: model.alertsEnabled)
         _endpoint = State(initialValue: model.apiEndpoint)
         _source = State(initialValue: model.scheduleSource)
         _scheduleName = State(initialValue: model.manualScheduleName)
@@ -492,6 +542,9 @@ private struct SettingsView: View {
                 Text("Use 24-hour HH:MM times. Passing time is inferred between periods.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Divider()
+            Toggle("Notify me 5 minutes before class ends", isOn: $wantsAlerts)
+                .toggleStyle(.switch)
             if let validationMessage {
                 Text(validationMessage).font(.caption).foregroundStyle(.red)
             }
@@ -504,13 +557,31 @@ private struct SettingsView: View {
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }
-                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+                Button("Save") { Task { await save() } }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
     }
 
-    private func save() {
+    private func authorizeAlerts() async -> Bool {
+        guard wantsAlerts else { return true }
+        do {
+            if try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) {
+                return true
+            }
+            validationMessage = "Allow Bell Schedule in System Settings → Notifications, or turn off the reminder to save."
+        } catch {
+            validationMessage = "Couldn’t request notification access. Try again or turn off the reminder to save."
+        }
+        return false
+    }
+
+    private func save() async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
         if source == "manual" {
             guard !periods.isEmpty else {
                 validationMessage = "Add at least one period."
@@ -528,6 +599,8 @@ private struct SettingsView: View {
                 validationMessage = "Periods can’t overlap. Adjust their times."
                 return
             }
+            guard await authorizeAlerts() else { return }
+            model.alertsEnabled = wantsAlerts
             model.manualScheduleName = scheduleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "My Schedule" : scheduleName
             model.manualPeriods = sorted
             model.selectSource("manual")
@@ -541,6 +614,8 @@ private struct SettingsView: View {
             validationMessage = "Enter a complete HTTP or HTTPS URL."
             return
         }
+        guard await authorizeAlerts() else { return }
+        model.alertsEnabled = wantsAlerts
         model.apiEndpoint = url.absoluteString
         model.selectSource("api")
         dismiss()

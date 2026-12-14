@@ -77,6 +77,12 @@ For command-line builds with Xcode installed:
 xcodebuild -project BellSchedule.xcodeproj -scheme BellSchedule -configuration Release -destination 'platform=macOS' -derivedDataPath build ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO build
 ```
 
+## Five-minute reminders
+
+Open the bell menu, click the gear, turn on **Notify me 5 minutes before class ends**, and click **Save**. Allow notifications when macOS asks. Reminders are off by default. To change a denied permission, open System Settings → Notifications → Bell Schedule.
+
+Keep the app running. It sends one silent banner when a scheduled period has five minutes or less remaining, including if you launch during that window. This works with API and manual schedules. Each scheduled block counts, including lunch if listed as a period. Passing time does not trigger alerts.
+
 ## Manual schedules
 
 Open Settings from the menu bar popover, choose **Manual**, set a schedule name, and add periods with 24-hour `HH:MM` start and end times. Passing periods are inferred from gaps between entered periods. Schedules are stored locally in UserDefaults.
@@ -91,4 +97,4 @@ The app checks GitHub Releases once a day at launch and also has a **Check for U
 
 To publish a release, push a version tag such as `v1.1.1`. The GitHub Actions workflow builds the Universal app, creates `BellSchedule.app.zip` and `BellSchedule.dmg`, and attaches both files to a GitHub Release. Keep the project’s `MARKETING_VERSION` aligned with the release tag. The repository must be public so users can check releases without GitHub credentials.
 
-The release workflow gives the mounted volume a bell icon rendered from the native `bell.fill` SF Symbol. It produces unsigned builds because this project does not have an Apple Developer ID signing certificate configured. macOS may require users to approve the app the first time they open it. Automatic updates replace the app only when it is installed in a folder writable by the current user; `~/Applications` is suitable when `/Applications` is protected.
+The release workflow gives the mounted volume a bell icon rendered from the native `bell.fill` SF Symbol. It produces ad hoc signed builds because this project does not have an Apple Developer ID signing certificate configured. macOS may require users to approve the app the first time they open it. Automatic updates replace the app only when it is installed in a folder writable by the current user; `~/Applications` is suitable when `/Applications` is protected.
