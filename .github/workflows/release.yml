@@ -1,0 +1,53 @@
+name: Build and publish release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build Universal app
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          VERSION="${VERSION_TAG#v}"
+          xcodebuild \
+            -project BellSchedule.xcodeproj \
+            -scheme BellSchedule \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath build \
+            ARCHS='arm64 x86_64' \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+          APP="build/Build/Products/Release/BellSchedule.app"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" BellSchedule.app.zip
+          hdiutil create \
+            -volname "Bell Schedule $VERSION" \
+            -srcfolder "$APP" \
+            -ov -format UDZO BellSchedule.dmg
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${VERSION_TAG#v}"
+          gh release create "$VERSION_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Bell Schedule $VERSION" \
+            --generate-notes \
+            BellSchedule.app.zip BellSchedule.dmg
+

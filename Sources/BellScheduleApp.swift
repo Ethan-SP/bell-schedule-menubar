@@ -17,10 +17,11 @@ private struct ManualPeriod: Codable, Identifiable {
 @main
 struct BellScheduleApp: App {
     @StateObject private var model = ScheduleModel()
+    @StateObject private var updates = UpdateManager()
 
     var body: some Scene {
         MenuBarExtra {
-            MenuContent(model: model)
+            MenuContent(model: model, updates: updates)
         } label: {
             Image(systemName: model.isInClass ? "bell.fill" : "bell")
                 .symbolRenderingMode(.hierarchical)
@@ -282,6 +283,7 @@ private enum ScheduleError: Error { case schoolMissing }
 
 private struct MenuContent: View {
     @ObservedObject var model: ScheduleModel
+    @ObservedObject var updates: UpdateManager
     @State private var showingSettings = false
 
     var body: some View {
@@ -346,6 +348,11 @@ private struct MenuContent: View {
                     .font(.caption2).foregroundStyle(.tertiary)
             }
 
+            if updates.isInstalling {
+                Label("Downloading update…", systemImage: "arrow.down.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             Divider()
             HStack {
                 Button {
@@ -360,6 +367,11 @@ private struct MenuContent: View {
                 Button { showingSettings = true } label: {
                     Image(systemName: "gearshape")
                 }.buttonStyle(.borderless).help("Settings")
+                Button {
+                    Task { await updates.checkForUpdates(force: true) }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                }.buttonStyle(.borderless).help("Check for Updates")
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .buttonStyle(.borderless)
             }
@@ -368,6 +380,23 @@ private struct MenuContent: View {
         .frame(width: 310)
         .sheet(isPresented: $showingSettings) {
             SettingsView(model: model).frame(width: 390)
+        }
+        .alert(item: $updates.notice) { notice in
+            switch notice.kind {
+            case .available:
+                Alert(
+                    title: Text("Update Available"),
+                    message: Text("Bell Schedule \(notice.version ?? "") is ready to install. The app will restart when the update finishes."),
+                    primaryButton: .default(Text("Update Now")) {
+                        Task { await updates.installAvailableUpdate() }
+                    },
+                    secondaryButton: .cancel(Text("Later"))
+                )
+            case .upToDate:
+                Alert(title: Text("You’re Up to Date"), message: Text(notice.message ?? ""), dismissButton: .default(Text("OK")))
+            case .failure:
+                Alert(title: Text("Update Check"), message: Text(notice.message ?? ""), dismissButton: .default(Text("OK")))
+            }
         }
     }
 
