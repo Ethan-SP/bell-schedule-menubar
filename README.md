@@ -14,7 +14,9 @@ This release lacks Apple Developer ID signing and notarization. If you downloade
 xattr -d com.apple.quarantine "/Applications/BellSchedule.app" && open "/Applications/BellSchedule.app"
 ```
 
-This removes the download quarantine flag from this app only and skips the usual first-open check. It does not verify the publisher. If macOS reports malware or a damaged app, stop and discard the download.
+If successful, this removes the download quarantine flag from this app only and skips the usual first-open check. It does not verify the publisher. If macOS reports malware or a damaged app, stop and discard the download.
+
+**If Terminal says “Operation not permitted”**, the command stops before opening the app. Double-click BellSchedule in Applications, dismiss the developer warning, then open **System Settings → Privacy & Security**. Under Security, click **Open Anyway** for BellSchedule and confirm. The button is available for about an hour after you try to open the app.
 
 ### Install entirely from Terminal
 
