@@ -79,6 +79,10 @@ For command-line builds with Xcode installed:
 xcodebuild -project BellSchedule.xcodeproj -scheme BellSchedule -configuration Release -destination 'platform=macOS' -derivedDataPath build ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO build
 ```
 
+## Time format
+
+In Settings, turn **Use 24-hour time** off for times like **1:30 PM** or on for **13:30** (the default), then click Save. This applies to both schedule sources, manual entry, sync times and reminders.
+
 ## Five-minute reminders
 
 Open the bell menu, click the gear, turn on **Notify me 5 minutes before class ends**, and click **Save**. Allow notifications when macOS asks. Reminders are off by default. To change a denied permission, open System Settings → Notifications → Bell Schedule.
@@ -87,7 +91,7 @@ Keep the app running. It sends one silent banner when a scheduled period has fiv
 
 ## Manual schedules
 
-Open Settings from the menu bar popover, choose **Manual**, set a schedule name, and add periods with 24-hour `HH:MM` start and end times. Passing periods are inferred from gaps between entered periods. Schedules are stored locally in UserDefaults.
+Open Settings from the menu bar popover, choose **Manual**, set a schedule name, and add periods with start and end times in the selected format. Passing periods are inferred from gaps between entered periods. Schedules are stored locally in UserDefaults.
 
 ## API format
 

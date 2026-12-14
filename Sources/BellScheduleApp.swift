@@ -8,6 +8,43 @@ private enum AppDefaults {
     static let school = "high-school"
 }
 
+// Store wall-clock values as HH:mm. Only the editor and display use AM/PM.
+private enum BellClock {
+    static var military: Bool {
+        get { UserDefaults.standard.object(forKey: "use24HourTime") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "use24HourTime") }
+    }
+
+    static func display(_ value: String, military: Bool = military) -> String {
+        guard let time = canonical(value, military: true),
+              let hour = Int(time.prefix(2)) else { return value }
+        if military { return time }
+        return "\(hour % 12 == 0 ? 12 : hour % 12):\(time.suffix(2)) \(hour < 12 ? "AM" : "PM")"
+    }
+
+    static func localTime(_ date: Date) -> String {
+        let calendar = Calendar.current
+        return display(String(format: "%02d:%02d", calendar.component(.hour, from: date),
+                              calendar.component(.minute, from: date)))
+    }
+
+    static func canonical(_ input: String, military: Bool) -> String? {
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let pm = value.hasSuffix("PM")
+        if !military {
+            guard pm || value.hasSuffix("AM") else { return nil }
+            value = String(value.dropLast(2)).trimmingCharacters(in: .whitespaces)
+        }
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, (1...2).contains(parts[0].count), parts[1].count == 2,
+              parts.allSatisfy({ $0.allSatisfy(\.isNumber) }),
+              var hour = Int(parts[0]), let minute = Int(parts[1]), minute < 60,
+              (military ? 0...23 : 1...12).contains(hour) else { return nil }
+        if !military { hour = hour % 12 + (pm ? 12 : 0) }
+        return String(format: "%02d:%02d", hour, minute)
+    }
+}
+
 private struct ManualPeriod: Codable, Identifiable {
     var id = UUID()
     var name = "Period 1"
@@ -150,7 +187,7 @@ private final class ClassAlerts: NSObject, UNUserNotificationCenterDelegate {
         defaults.set(key, forKey: "lastClassAlert")
         let content = UNMutableNotificationContent()
         content.title = seconds >= 295 ? "5 minutes left" : "Less than 5 minutes left"
-        content.body = "\(period.name) ends at \(period.end)."
+        content.body = "\(period.name) ends at \(BellClock.display(period.end))."
         center.add(UNNotificationRequest(identifier: "class-ending", content: content, trigger: nil)) { error in
             if error != nil { NSLog("Bell Schedule could not deliver the class reminder.") }
         }
@@ -453,7 +490,7 @@ private struct MenuContent: View {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(period.name).font(.system(size: 16, weight: .semibold))
-                        Text("Ends at \(period.end)").font(.caption).foregroundColor(.secondary)
+                        Text("Ends at \(BellClock.display(period.end))").font(.caption).foregroundColor(.secondary)
                     }
                     Spacer()
                     Text(formatTime(model.remainingSeconds))
@@ -466,14 +503,14 @@ private struct MenuContent: View {
                     }
                 }.frame(height: 5)
                 if let next = model.school?.next_period {
-                    MenuLabel("Next: \(next.name) · \(next.start)", systemImage: "arrow.right")
+                    MenuLabel("Next: \(next.name) · \(BellClock.display(next.start))", systemImage: "arrow.right")
                         .font(.caption).foregroundColor(.secondary)
                 }
             } else {
                 MenuLabel(statusLabel, systemImage: statusIcon)
                     .font(.system(size: 16, weight: .medium))
                 if let next = model.school?.next_period {
-                    Text("Next: \(next.name) at \(next.start)")
+                    Text("Next: \(next.name) at \(BellClock.display(next.start))")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -488,7 +525,7 @@ private struct MenuContent: View {
             if let error = model.errorMessage {
                 Text(error).font(.caption).foregroundColor(.orange)
             } else if let synced = model.lastSynced {
-                Text("Updated \(DateFormatter.localizedString(from: synced, dateStyle: .none, timeStyle: .short))")
+                Text("Updated \(BellClock.localTime(synced))")
                     .font(.caption).foregroundColor(.secondary)
             }
 
@@ -578,6 +615,7 @@ private struct MenuContent: View {
 private struct SettingsView: View {
     @ObservedObject var model: ScheduleModel
     @Environment(\.presentationMode) private var presentation
+    @State private var military = BellClock.military
     @State private var wantsAlerts: Bool
     @State private var saving = false
     @State private var endpoint: String
@@ -592,7 +630,10 @@ private struct SettingsView: View {
         _endpoint = State(initialValue: model.apiEndpoint)
         _source = State(initialValue: model.scheduleSource)
         _scheduleName = State(initialValue: model.manualScheduleName)
-        _periods = State(initialValue: model.manualPeriods)
+        _periods = State(initialValue: model.manualPeriods.map { period in
+            ManualPeriod(id: period.id, name: period.name, start: BellClock.display(period.start),
+                         end: BellClock.display(period.end))
+        })
     }
 
     var body: some View {
@@ -614,7 +655,9 @@ private struct SettingsView: View {
                 HStack {
                     Text("Periods").font(.subheadline.weight(.medium))
                     Spacer()
-                    Button { periods.append(ManualPeriod(name: "Period \(periods.count + 1)")) } label: {
+                    Button { periods.append(ManualPeriod(name: "Period \(periods.count + 1)",
+                        start: BellClock.display("08:15", military: military),
+                        end: BellClock.display("09:00", military: military))) } label: {
                         MenuLabel("Add", systemImage: "plus")
                     }.buttonStyle(BorderlessButtonStyle())
                 }
@@ -624,11 +667,11 @@ private struct SettingsView: View {
                             HStack(spacing: 6) {
                                 TextField("Name", text: $period.name)
                                     .textFieldStyle(RoundedBorderTextFieldStyle()).frame(minWidth: 88)
-                                TextField("08:15", text: $period.start)
-                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: 64)
+                                TextField(military ? "08:15" : "8:15 AM", text: $period.start)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: military ? 64 : 88)
                                 Text("–").foregroundColor(.secondary)
-                                TextField("09:00", text: $period.end)
-                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: 64)
+                                TextField(military ? "09:00" : "9:00 AM", text: $period.end)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: military ? 64 : 88)
                                 Button { periods.removeAll { $0.id == period.id } } label: {
                                     MenuLabel("−", systemImage: "minus.circle", iconOnly: true)
                                 }.buttonStyle(BorderlessButtonStyle()).foregroundColor(.secondary)
@@ -636,10 +679,13 @@ private struct SettingsView: View {
                         }
                     }
                 }.frame(maxHeight: 230)
-                Text("Use 24-hour HH:MM times. Passing time is inferred between periods.")
+                Text(military ? "Enter times like 13:30." : "Include AM or PM, for example 1:30 PM.")
                     .font(.caption).foregroundColor(.secondary)
             }
             Divider()
+            Toggle("Use 24-hour time",
+                   isOn: Binding(get: { military }, set: changeFormat))
+                .toggleStyle(SwitchToggleStyle())
             Toggle("Notify me 5 minutes before class ends", isOn: $wantsAlerts)
                 .toggleStyle(SwitchToggleStyle())
             if let validationMessage {
@@ -684,11 +730,12 @@ private struct SettingsView: View {
                 validationMessage = "Add at least one period."
                 return
             }
-            let sorted = periods.sorted { $0.start < $1.start }
+            guard let normalized = normalizedPeriods() else { return }
+            let sorted = normalized.sorted { $0.start < $1.start }
             for period in sorted {
-                guard validTime(period.start), validTime(period.end), period.start < period.end,
+                guard period.start < period.end,
                       !period.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    validationMessage = "Use a name and valid 24-hour start/end times for each period."
+                    validationMessage = "Name each period and set its end after its start."
                     return
                 }
             }
@@ -697,6 +744,7 @@ private struct SettingsView: View {
                 return
             }
             guard await authorizeAlerts() else { return }
+            BellClock.military = military
             model.alertsEnabled = wantsAlerts
             model.manualScheduleName = scheduleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "My Schedule" : scheduleName
             model.manualPeriods = sorted
@@ -712,15 +760,35 @@ private struct SettingsView: View {
             return
         }
         guard await authorizeAlerts() else { return }
+        BellClock.military = military
         model.alertsEnabled = wantsAlerts
         model.apiEndpoint = url.absoluteString
         model.selectSource("api")
         presentation.wrappedValue.dismiss()
     }
 
-    private func validTime(_ value: String) -> Bool {
-        let parts = value.split(separator: ":")
-        guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return false }
-        return (0...23).contains(hour) && (0...59).contains(minute)
+    private func normalizedPeriods() -> [ManualPeriod]? {
+        var result = periods
+        for i in result.indices {
+            guard let start = BellClock.canonical(result[i].start, military: military),
+                  let end = BellClock.canonical(result[i].end, military: military) else {
+                validationMessage = military ? "Enter times like 13:30." : "Enter times like 1:30 PM."
+                return nil
+            }
+            result[i].start = start
+            result[i].end = end
+        }
+        return result
+    }
+
+    private func changeFormat(_ enabled: Bool) {
+        guard let normalized = normalizedPeriods() else { return }
+        periods = normalized.map { period in
+            ManualPeriod(id: period.id, name: period.name,
+                         start: BellClock.display(period.start, military: enabled),
+                         end: BellClock.display(period.end, military: enabled))
+        }
+        military = enabled
+        validationMessage = nil
     }
 }
