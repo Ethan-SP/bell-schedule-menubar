@@ -16,6 +16,47 @@ private struct ManualPeriod: Codable, Identifiable {
 }
 
 @main
+enum Launcher {
+    @MainActor static func main() {
+        if #available(macOS 13, *) {
+            BellScheduleApp.main()
+        } else {
+            let controller = LegacyMenu()
+            withExtendedLifetime(controller) { NSApplication.shared.run() }
+        }
+    }
+}
+
+@MainActor
+private final class LegacyMenu: NSObject {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let popover = NSPopover()
+    let model = ScheduleModel()
+    let updates = UpdateManager()
+
+    override init() {
+        super.init()
+        let icon = NSImage(named: "BellSchedule")?.copy() as? NSImage
+        icon?.size = NSSize(width: 18, height: 18)
+        item.button?.image = icon
+        if icon == nil { item.button?.title = "🔔" }
+        item.button?.target = self
+        item.button?.action = #selector(toggle)
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView: MenuContent(model: model, updates: updates))
+    }
+
+    @objc private func toggle() {
+        guard let button = item.button else { return }
+        if popover.isShown { popover.performClose(nil) }
+        else {
+            NSApp.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+}
+
+@available(macOS 13, *)
 struct BellScheduleApp: App {
     @StateObject private var model = ScheduleModel()
     @StateObject private var updates = UpdateManager()
@@ -85,7 +126,8 @@ private final class ClassAlerts: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completion: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completion([.banner, .list])
+        if #available(macOS 11, *) { completion([.banner, .list]) }
+        else { completion([.alert]) }
     }
 
     func notify(_ period: PeriodInfo, school: String, day: String, seconds: Int) {
@@ -105,11 +147,26 @@ private final class ClassAlerts: NSObject, UNUserNotificationCenterDelegate {
 
 @MainActor
 private final class ScheduleModel: ObservableObject {
-    @AppStorage("apiEndpoint") var apiEndpoint = AppDefaults.endpoint
-    @AppStorage("schoolID") var schoolID = AppDefaults.school
-    @AppStorage("scheduleSource") var scheduleSource = "api"
-    @AppStorage("manualScheduleName") var manualScheduleName = "My Schedule"
-    @AppStorage("manualScheduleJSON") private var manualScheduleJSON = "[]"
+    var apiEndpoint: String {
+        get { UserDefaults.standard.object(forKey: "apiEndpoint") as? String ?? AppDefaults.endpoint }
+        set { UserDefaults.standard.set(newValue, forKey: "apiEndpoint") }
+    }
+    var schoolID: String {
+        get { UserDefaults.standard.object(forKey: "schoolID") as? String ?? AppDefaults.school }
+        set { UserDefaults.standard.set(newValue, forKey: "schoolID") }
+    }
+    var scheduleSource: String {
+        get { UserDefaults.standard.object(forKey: "scheduleSource") as? String ?? "api" }
+        set { UserDefaults.standard.set(newValue, forKey: "scheduleSource") }
+    }
+    var manualScheduleName: String {
+        get { UserDefaults.standard.object(forKey: "manualScheduleName") as? String ?? "My Schedule" }
+        set { UserDefaults.standard.set(newValue, forKey: "manualScheduleName") }
+    }
+    private var manualScheduleJSON: String {
+        get { UserDefaults.standard.object(forKey: "manualScheduleJSON") as? String ?? "[]" }
+        set { UserDefaults.standard.set(newValue, forKey: "manualScheduleJSON") }
+    }
     @Published private(set) var school: SchoolSchedule?
     @Published private(set) var lastSynced: Date?
     @Published private(set) var errorMessage: String?
@@ -122,7 +179,10 @@ private final class ScheduleModel: ObservableObject {
     private var lastResponseAt: Date?
     private lazy var alerts = ClassAlerts()
     private var apiDay = ""
-    @AppStorage("classAlertsEnabled") var alertsEnabled = false
+    var alertsEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "classAlertsEnabled") as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: "classAlertsEnabled") }
+    }
 
     private func checkAlert() {
         guard alertsEnabled, isInClass, let period = school?.current_period,
@@ -175,7 +235,7 @@ private final class ScheduleModel: ObservableObject {
         do {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fetch(request)
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
@@ -284,7 +344,7 @@ private final class ScheduleModel: ObservableObject {
     private func startTimers() {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard !Task.isCancelled else { break }
                 if self?.scheduleSource == "manual" { self?.updateManualSchedule() }
                 else { await self?.refresh() }
@@ -292,7 +352,7 @@ private final class ScheduleModel: ObservableObject {
         }
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled else { break }
                 self?.tick()
                 self?.checkAlert()
@@ -328,6 +388,23 @@ private final class ScheduleModel: ObservableObject {
 
 private enum ScheduleError: Error { case schoolMissing }
 
+private struct MenuLabel: View {
+    let title: String
+    let symbol: String
+    let iconOnly: Bool
+    init(_ title: String, systemImage: String, iconOnly: Bool = false) {
+        self.title = title
+        symbol = systemImage
+        self.iconOnly = iconOnly
+    }
+    var body: some View {
+        if #available(macOS 11, *) {
+            if iconOnly { Image(systemName: symbol).help(title) }
+            else { Label(title, systemImage: symbol) }
+        } else { Text(title) }
+    }
+}
+
 private struct MenuContent: View {
     @ObservedObject var model: ScheduleModel
     @ObservedObject var updates: UpdateManager
@@ -340,44 +417,52 @@ private struct MenuContent: View {
                     Text(model.school?.school_name ?? "Bell Schedule")
                         .font(.headline)
                     Text(model.school?.schedule?.name ?? statusLabel)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundColor(.secondary)
                 }
                 Spacer()
                 if model.scheduleSource == "api" {
+                    if #available(macOS 12, *) {
                     Menu {
                         Button("High School") { select("high-school") }
                         Button("Middle School") { select("middle-school") }
                     } label: {
                         Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundColor(.secondary)
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    } else {
+                        Button("Switch school") { select(model.schoolID == "high-school" ? "middle-school" : "high-school") }
+                    }
                 }
             }
 
             if let period = model.school?.current_period, model.isInClass {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(period.name).font(.title3.weight(.semibold))
-                        Text("Ends at \(period.end)").font(.caption).foregroundStyle(.secondary)
+                        Text(period.name).font(.system(size: 16, weight: .semibold))
+                        Text("Ends at \(period.end)").font(.caption).foregroundColor(.secondary)
                     }
                     Spacer()
                     Text(formatTime(model.remainingSeconds))
                         .font(.system(size: 26, weight: .medium, design: .rounded).monospacedDigit())
                 }
-                ProgressView(value: model.progress)
-                    .tint(.accentColor)
+                GeometryReader { bounds in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.2))
+                        Capsule().fill(Color.accentColor).frame(width: bounds.size.width * CGFloat(model.progress))
+                    }
+                }.frame(height: 5)
                 if let next = model.school?.next_period {
-                    Label("Next: \(next.name) · \(next.start)", systemImage: "arrow.right")
-                        .font(.caption).foregroundStyle(.secondary)
+                    MenuLabel("Next: \(next.name) · \(next.start)", systemImage: "arrow.right")
+                        .font(.caption).foregroundColor(.secondary)
                 }
             } else {
-                Label(statusLabel, systemImage: statusIcon)
-                    .font(.title3.weight(.medium))
+                MenuLabel(statusLabel, systemImage: statusIcon)
+                    .font(.system(size: 16, weight: .medium))
                 if let next = model.school?.next_period {
                     Text("Next: \(next.name) at \(next.start)")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundColor(.secondary)
                 }
             }
 
@@ -385,19 +470,19 @@ private struct MenuContent: View {
                 HStack(spacing: 6) {
                     Text(type.capitalized)
                     if let reason = school.override_reason, !reason.isEmpty { Text("· \(reason)") }
-                }.font(.caption2).foregroundStyle(.secondary)
+                }.font(.caption).foregroundColor(.secondary)
             }
 
             if let error = model.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.orange)
+                Text(error).font(.caption).foregroundColor(.orange)
             } else if let synced = model.lastSynced {
-                Text("Updated \(synced.formatted(date: .omitted, time: .shortened))")
-                    .font(.caption2).foregroundStyle(.tertiary)
+                Text("Updated \(DateFormatter.localizedString(from: synced, dateStyle: .none, timeStyle: .short))")
+                    .font(.caption).foregroundColor(.secondary)
             }
 
             if updates.isInstalling {
-                Label("Downloading update…", systemImage: "arrow.down.circle")
-                    .font(.caption).foregroundStyle(.secondary)
+                MenuLabel("Downloading update…", systemImage: "arrow.down.circle")
+                    .font(.caption).foregroundColor(.secondary)
             }
 
             Divider()
@@ -406,21 +491,21 @@ private struct MenuContent: View {
                     if model.scheduleSource == "manual" { model.updateManualSchedule() }
                     else { Task { await model.refresh() } }
                 } label: {
-                    if model.isRefreshing { ProgressView().controlSize(.small) }
-                    else { Label("Refresh", systemImage: "arrow.clockwise") }
+                    if model.isRefreshing { Text("Refreshing…") }
+                    else { MenuLabel("Refresh", systemImage: "arrow.clockwise") }
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(BorderlessButtonStyle())
                 Spacer()
                 Button { showingSettings = true } label: {
-                    Image(systemName: "gearshape")
-                }.buttonStyle(.borderless).help("Settings")
+                    MenuLabel("Settings", systemImage: "gearshape", iconOnly: true)
+                }.buttonStyle(BorderlessButtonStyle())
                 Button {
                     Task { await updates.checkForUpdates(force: true) }
                 } label: {
-                    Image(systemName: "arrow.down.circle")
-                }.buttonStyle(.borderless).help("Check for Updates")
+                    MenuLabel("Updates", systemImage: "arrow.down.circle", iconOnly: true)
+                }.buttonStyle(BorderlessButtonStyle())
                 Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(BorderlessButtonStyle())
             }
         }
         .padding(16)
@@ -480,7 +565,7 @@ private struct MenuContent: View {
 
 private struct SettingsView: View {
     @ObservedObject var model: ScheduleModel
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var presentation
     @State private var wantsAlerts: Bool
     @State private var saving = false
     @State private var endpoint: String
@@ -500,69 +585,69 @@ private struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Settings").font(.title2.weight(.semibold))
+            Text("Settings").font(.system(size: 20, weight: .semibold))
             Picker("Schedule source", selection: $source) {
                 Text("API").tag("api")
                 Text("Manual").tag("manual")
-            }.pickerStyle(.segmented)
+            }.pickerStyle(SegmentedPickerStyle())
 
             if source == "api" {
                 Text("Bell Schedule API endpoint").font(.subheadline.weight(.medium))
                 TextField("https://example.com/api/v1/status", text: $endpoint)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(RoundedBorderTextFieldStyle())
                 Text("Use a status endpoint that returns a schedules array. For NPA, the default endpoint includes both schools.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundColor(.secondary)
             } else {
-                TextField("Schedule name", text: $scheduleName).textFieldStyle(.roundedBorder)
+                TextField("Schedule name", text: $scheduleName).textFieldStyle(RoundedBorderTextFieldStyle())
                 HStack {
                     Text("Periods").font(.subheadline.weight(.medium))
                     Spacer()
                     Button { periods.append(ManualPeriod(name: "Period \(periods.count + 1)")) } label: {
-                        Label("Add", systemImage: "plus")
-                    }.buttonStyle(.borderless)
+                        MenuLabel("Add", systemImage: "plus")
+                    }.buttonStyle(BorderlessButtonStyle())
                 }
                 ScrollView {
                     VStack(spacing: 8) {
                         ForEach($periods) { $period in
                             HStack(spacing: 6) {
                                 TextField("Name", text: $period.name)
-                                    .textFieldStyle(.roundedBorder).frame(minWidth: 88)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(minWidth: 88)
                                 TextField("08:15", text: $period.start)
-                                    .textFieldStyle(.roundedBorder).frame(width: 64)
-                                Text("–").foregroundStyle(.secondary)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: 64)
+                                Text("–").foregroundColor(.secondary)
                                 TextField("09:00", text: $period.end)
-                                    .textFieldStyle(.roundedBorder).frame(width: 64)
+                                    .textFieldStyle(RoundedBorderTextFieldStyle()).frame(width: 64)
                                 Button { periods.removeAll { $0.id == period.id } } label: {
-                                    Image(systemName: "minus.circle")
-                                }.buttonStyle(.borderless).foregroundStyle(.secondary)
+                                    MenuLabel("−", systemImage: "minus.circle", iconOnly: true)
+                                }.buttonStyle(BorderlessButtonStyle()).foregroundColor(.secondary)
                             }
                         }
                     }
                 }.frame(maxHeight: 230)
                 Text("Use 24-hour HH:MM times. Passing time is inferred between periods.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundColor(.secondary)
             }
             Divider()
             Toggle("Notify me 5 minutes before class ends", isOn: $wantsAlerts)
-                .toggleStyle(.switch)
+                .toggleStyle(SwitchToggleStyle())
             if let validationMessage {
-                Text(validationMessage).font(.caption).foregroundStyle(.red)
+                Text(validationMessage).font(.caption).foregroundColor(.red)
             }
             HStack {
                 Button("Reset to Default") {
                     endpoint = AppDefaults.endpoint
                     model.resetEndpoint()
                     source = "api"
-                    dismiss()
+                    presentation.wrappedValue.dismiss()
                 }
                 Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Save") { Task { await save() } }.keyboardShortcut(.defaultAction)
+                Button("Cancel") { presentation.wrappedValue.dismiss() }
+                Button("Save") { Task { await save() } }
             }
         }
         .padding(20)
         .disabled(saving)
-        .interactiveDismissDisabled(saving)
+
     }
 
     private func authorizeAlerts() async -> Bool {
@@ -604,7 +689,7 @@ private struct SettingsView: View {
             model.manualScheduleName = scheduleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "My Schedule" : scheduleName
             model.manualPeriods = sorted
             model.selectSource("manual")
-            dismiss()
+            presentation.wrappedValue.dismiss()
             return
         }
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -618,7 +703,7 @@ private struct SettingsView: View {
         model.alertsEnabled = wantsAlerts
         model.apiEndpoint = url.absoluteString
         model.selectSource("api")
-        dismiss()
+        presentation.wrappedValue.dismiss()
     }
 
     private func validTime(_ value: String) -> Bool {

@@ -2,7 +2,9 @@
 
 A lightweight native macOS menu bar app built with SwiftUI. It supports the Northland Preparatory Academy Bell Schedule API and locally entered schedules for users without an API.
 
-## Install on macOS 13 or later
+## Install on macOS Catalina or later
+
+The Universal release targets Intel Macs on Catalina 10.15 and Apple Silicon Macs on Big Sur 11 or later. On macOS 10.15 through 12 an AppKit status item hosts the SwiftUI interface. Ventura and later use MenuBarExtra.
 
 [Download BellSchedule.dmg](https://github.com/Ethan-SP/bell-schedule-menubar/releases/latest/download/BellSchedule.dmg). Open it, drag **BellSchedule** onto **Applications**, then eject the disk image. Open BellSchedule from Applications and click the bell in the menu bar. Quit any running copy before replacing it.
 
@@ -69,7 +71,7 @@ Paste the whole block for a fresh install. It downloads the latest official Univ
 
 ## Build
 
-Open `BellSchedule.xcodeproj` in Xcode and build the `BellSchedule` scheme. The project is configured for a Universal Binary with `arm64` and `x86_64` architectures, targeting macOS 13 or later.
+Open `BellSchedule.xcodeproj` in Xcode and build the `BellSchedule` scheme. The project is configured for a Universal Binary with `arm64` and `x86_64` architectures, targeting macOS 12 locally with Xcode 27. Release builds use Xcode 16.4 with MACOSX_DEPLOYMENT_TARGET=10.15 to support older systems.
 
 For command-line builds with Xcode installed:
 

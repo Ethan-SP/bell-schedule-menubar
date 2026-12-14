@@ -24,19 +24,24 @@ jobs:
           BUILD_NUMBER: ${{ github.run_number }}
         run: |
           VERSION="${VERSION_TAG#v}"
-          xcodebuild \
+          DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer xcodebuild \
             -project BellSchedule.xcodeproj \
             -scheme BellSchedule \
             -configuration Release \
             -destination 'platform=macOS' \
             -derivedDataPath build \
             ARCHS='arm64 x86_64' \
+            MACOSX_DEPLOYMENT_TARGET=10.15 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_IDENTITY="-" \
             MARKETING_VERSION="$VERSION" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             build
           APP="build/Build/Products/Release/BellSchedule.app"
+          BIN="$APP/Contents/MacOS/BellSchedule"
+          lipo -verify_arch x86_64 arm64 "$BIN"
+          xcrun vtool -show-build "$BIN"
+          plutil -extract LSMinimumSystemVersion raw "$APP/Contents/Info.plist" | grep -Fx 10.15
           ditto -c -k --sequesterRsrc --keepParent "$APP" BellSchedule.app.zip
 
           ICON_TOOL="$RUNNER_TEMP/make-bell-schedule-icon"

@@ -70,7 +70,7 @@ final class UpdateManager: ObservableObject {
             )
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("BellScheduleMenuBar/1", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fetch(request)
             guard let http = response as? HTTPURLResponse else { throw UpdateError.invalidResponse }
             guard http.statusCode == 200 else {
                 if force { notice = UpdateNotice(kind: .failure, version: nil, message: "GitHub couldn’t be reached or no release has been published yet.") }
@@ -128,19 +128,25 @@ final class UpdateManager: ObservableObject {
         var request = URLRequest(url: update.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
         request.setValue("BellScheduleMenuBar/1", forHTTPHeaderField: "User-Agent")
-        let (downloadedFile, response) = try await URLSession.shared.download(for: request)
+        let archiveURL = workDirectory.appendingPathComponent(UpdateConfiguration.assetName)
+        let response: URLResponse = try await withCheckedThrowingContinuation { continuation in
+            URLSession.shared.downloadTask(with: request) { temporary, response, error in
+                do {
+                    if let error { throw error }
+                    guard let temporary, let response else { throw UpdateError.downloadFailed }
+                    try FileManager.default.moveItem(at: temporary, to: archiveURL)
+                    continuation.resume(returning: response)
+                } catch { continuation.resume(throwing: error) }
+            }.resume()
+        }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let finalURL = http.url, Self.isGitHubURL(finalURL) else { throw UpdateError.downloadFailed }
-        let attributes = try FileManager.default.attributesOfItem(atPath: downloadedFile.path)
-        guard let size = attributes[.size] as? NSNumber, size.intValue > 0, size.intValue <= 200_000_000 else {
-            throw UpdateError.invalidArchive
-        }
-        let archiveData = try Data(contentsOf: downloadedFile, options: .mappedIfSafe)
+        let archiveData = try Data(contentsOf: archiveURL, options: .mappedIfSafe)
+        guard !archiveData.isEmpty, archiveData.count <= 200_000_000 else { throw UpdateError.invalidArchive }
         let actualDigest = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
         guard actualDigest == update.digest else { throw UpdateError.checksumMismatch }
 
-        let archiveURL = workDirectory.appendingPathComponent(UpdateConfiguration.assetName)
-        try FileManager.default.moveItem(at: downloadedFile, to: archiveURL)
+
         try Self.run("/usr/bin/ditto", arguments: ["-x", "-k", archiveURL.path, workDirectory.path])
 
         let stagedApp = workDirectory.appendingPathComponent("BellSchedule.app", isDirectory: true)
@@ -247,5 +253,15 @@ private enum UpdateError: LocalizedError {
         case .checksumMismatch: "The update failed its integrity check and wasn’t installed."
         case .unwritableInstallLocation: "Bell Schedule is installed in a protected folder. Move it to your Applications folder or another folder you own, then try again."
         }
+    }
+}
+
+// URLSession's async overloads require Monterey.
+func fetch(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    try await withCheckedThrowingContinuation { continuation in
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let data, let response, error == nil { continuation.resume(returning: (data, response)) }
+            else { continuation.resume(throwing: error ?? URLError(.badServerResponse)) }
+        }.resume()
     }
 }
