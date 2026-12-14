@@ -1,0 +1,525 @@
+import SwiftUI
+import Foundation
+import AppKit
+
+private enum AppDefaults {
+    static let endpoint = "https://tools.npa.school/BellSchedule/api/v1/status"
+    static let school = "high-school"
+}
+
+private struct ManualPeriod: Codable, Identifiable {
+    var id = UUID()
+    var name = "Period 1"
+    var start = "08:15"
+    var end = "09:00"
+}
+
+@main
+struct BellScheduleApp: App {
+    @StateObject private var model = ScheduleModel()
+
+    var body: some Scene {
+        MenuBarExtra {
+            MenuContent(model: model)
+        } label: {
+            Image(systemName: model.isInClass ? "bell.fill" : "bell")
+                .symbolRenderingMode(.hierarchical)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+// API contract: GET /api/v1/status (or /api/v1/status/{school}) returns
+// { timestamp, date, timezone, schedules: [{ school, school_name, status,
+// schedule: { name, type }, current_period: { number, name, start, end },
+// next_period: { number, name, start, end }, seconds_remaining,
+// percentage_elapsed, source, override_reason }] }. Period start/end are
+// local HH:mm values; timestamps are ISO-8601. Null current_period and
+// seconds_remaining indicate before/after school, passing time, or no schedule.
+// start is inclusive and end exclusive. Poll every 15 seconds; interpolate the
+// displayed countdown locally between responses.
+private struct APIResponse: Decodable {
+    let timestamp: String
+    let date: String
+    let timezone: String
+    let schedules: [SchoolSchedule]
+}
+
+private struct SchoolSchedule: Decodable {
+    let school: String
+    let school_name: String
+    let status: String
+    let schedule: ScheduleInfo?
+    let current_period: PeriodInfo?
+    let next_period: PeriodInfo?
+    let seconds_remaining: Int?
+    let percentage_elapsed: Double?
+    let source: String?
+    let override_reason: String?
+}
+
+private struct ScheduleInfo: Decodable {
+    let name: String
+    let type: String
+}
+
+private struct PeriodInfo: Decodable {
+    let number: Int?
+    let name: String
+    let start: String
+    let end: String
+}
+
+@MainActor
+private final class ScheduleModel: ObservableObject {
+    @AppStorage("apiEndpoint") var apiEndpoint = AppDefaults.endpoint
+    @AppStorage("schoolID") var schoolID = AppDefaults.school
+    @AppStorage("scheduleSource") var scheduleSource = "api"
+    @AppStorage("manualScheduleName") var manualScheduleName = "My Schedule"
+    @AppStorage("manualScheduleJSON") private var manualScheduleJSON = "[]"
+    @Published private(set) var school: SchoolSchedule?
+    @Published private(set) var lastSynced: Date?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var remainingSeconds: Int?
+    @Published private(set) var progress: Double = 0
+    @Published private(set) var isRefreshing = false
+
+    private var pollTask: Task<Void, Never>?
+    private var tickTask: Task<Void, Never>?
+    private var lastResponseAt: Date?
+    private var initialRemaining = 0
+
+    var manualPeriods: [ManualPeriod] {
+        get {
+            guard let data = manualScheduleJSON.data(using: .utf8),
+                  let periods = try? JSONDecoder().decode([ManualPeriod].self, from: data) else { return [] }
+            return periods
+        }
+        set {
+            guard let data = try? JSONEncoder().encode(newValue),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            manualScheduleJSON = json
+            if scheduleSource == "manual" { updateManualSchedule() }
+        }
+    }
+
+    var isInClass: Bool { school?.status == "in_class" }
+
+    init() {
+        startTimers()
+        if scheduleSource == "manual" { updateManualSchedule() }
+        else { Task { await refresh() } }
+    }
+
+    deinit {
+        pollTask?.cancel()
+        tickTask?.cancel()
+    }
+
+    func refresh() async {
+        guard scheduleSource == "api" else { return }
+        guard !isRefreshing else { return }
+        guard let url = URL(string: apiEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              url.host != nil else {
+            errorMessage = "Enter a valid HTTP or HTTPS endpoint in Settings."
+            return
+        }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let decoded = try JSONDecoder().decode(APIResponse.self, from: data)
+            guard let selected = decoded.schedules.first(where: { $0.school == schoolID }) else {
+                throw ScheduleError.schoolMissing
+            }
+            school = selected
+            lastSynced = Date()
+            lastResponseAt = Date()
+            initialRemaining = selected.seconds_remaining ?? 0
+            remainingSeconds = selected.seconds_remaining
+            progress = min(1, max(0, (selected.percentage_elapsed ?? 0) / 100))
+            errorMessage = nil
+        } catch {
+            errorMessage = error is ScheduleError ? "This endpoint has no data for the selected school." : "Couldn’t refresh. Showing the last available schedule."
+        }
+    }
+
+    func endpointChanged() {
+        school = nil
+        lastSynced = nil
+        errorMessage = nil
+        Task { await refresh() }
+    }
+
+    func selectSource(_ source: String) {
+        scheduleSource = source
+        errorMessage = nil
+        if source == "manual" {
+            lastSynced = nil
+            school = nil
+            updateManualSchedule()
+        } else {
+            school = nil
+            lastSynced = nil
+            Task { await refresh() }
+        }
+    }
+
+    func updateManualSchedule() {
+        guard scheduleSource == "manual" else { return }
+        let periods = manualPeriods.sorted {
+            (Self.minutes($0.start, allowing24: false) ?? 0) < (Self.minutes($1.start, allowing24: false) ?? 0)
+        }
+        guard !periods.isEmpty else {
+            school = nil
+            errorMessage = "Add at least one period to use your manual schedule."
+            return
+        }
+        let now = Calendar.current.dateComponents([.hour, .minute, .second], from: Date())
+        let minute = (now.hour ?? 0) * 60 + (now.minute ?? 0)
+        guard let firstStart = periods.first.flatMap({ Self.minutes($0.start, allowing24: false) }),
+              let lastEnd = periods.last.flatMap({ Self.minutes($0.end, allowing24: false) }) else {
+            errorMessage = "Check the period times. Use 24-hour HH:MM format."
+            return
+        }
+        let currentIndex = periods.firstIndex { period in
+            guard let start = Self.minutes(period.start, allowing24: false),
+                  let end = Self.minutes(period.end, allowing24: false) else { return false }
+            return minute >= start && minute < end
+        }
+        let nextIndex = periods.firstIndex { (Self.minutes($0.start, allowing24: false) ?? 0) > minute }
+        let status: String
+        if currentIndex != nil { status = "in_class" }
+        else if minute < firstStart { status = "before_school" }
+        else if minute >= lastEnd { status = "done" }
+        else { status = "between_periods" }
+
+        let current = currentIndex.map { periods[$0] }
+        let next = nextIndex.map { periods[$0] }
+        let start = current.flatMap { Self.minutes($0.start, allowing24: false) } ?? 0
+        let end = current.flatMap { Self.minutes($0.end, allowing24: false) } ?? 0
+        let remaining = current == nil ? nil : max(0, end * 60 - (minute * 60 + (now.second ?? 0)))
+        let elapsed = current == nil || end <= start ? nil : Double(minute - start) / Double(end - start) * 100
+        let makeInfo: (ManualPeriod?) -> PeriodInfo? = { item in
+            guard let item else { return nil }
+            return PeriodInfo(number: nil, name: item.name, start: item.start, end: item.end)
+        }
+        school = SchoolSchedule(
+            school: "manual", school_name: "Manual Schedule", status: status,
+            schedule: ScheduleInfo(name: manualScheduleName, type: "manual"),
+            current_period: makeInfo(current), next_period: makeInfo(next),
+            seconds_remaining: remaining, percentage_elapsed: elapsed,
+            source: "manual", override_reason: nil
+        )
+        if current != nil {
+            initialRemaining = remaining ?? 0
+            lastResponseAt = Date()
+            remainingSeconds = remaining
+            progress = (elapsed ?? 0) / 100
+        } else {
+            remainingSeconds = nil
+            progress = 0
+        }
+        errorMessage = nil
+    }
+
+    func resetEndpoint() {
+        apiEndpoint = AppDefaults.endpoint
+        selectSource("api")
+    }
+
+    private func startTimers() {
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled else { break }
+                if self?.scheduleSource == "manual" { self?.updateManualSchedule() }
+                else { await self?.refresh() }
+            }
+        }
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { break }
+                self?.tick()
+            }
+        }
+    }
+
+    private func tick() {
+        if scheduleSource == "manual" {
+            updateManualSchedule()
+            return
+        }
+        guard let remaining = school?.seconds_remaining, let lastResponseAt else { return }
+        let elapsed = max(0, Int(Date().timeIntervalSince(lastResponseAt)))
+        remainingSeconds = max(0, initialRemaining - elapsed)
+        if let period = school?.current_period,
+           let start = Self.minutes(period.start), let end = Self.minutes(period.end), end > start {
+            let duration = end - start
+            progress = min(1, max(0, Double(duration - (remainingSeconds ?? remaining)) / Double(duration)))
+        }
+    }
+
+    private static func minutes(_ value: String) -> Int? {
+        minutes(value, allowing24: true)
+    }
+
+    private static func minutes(_ value: String, allowing24: Bool) -> Int? {
+        let parts = value.split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2, (0...23).contains(parts[0]), (0...59).contains(parts[1]) else { return nil }
+        return parts[0] * 60 + parts[1]
+    }
+}
+
+private enum ScheduleError: Error { case schoolMissing }
+
+private struct MenuContent: View {
+    @ObservedObject var model: ScheduleModel
+    @State private var showingSettings = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.school?.school_name ?? "Bell Schedule")
+                        .font(.headline)
+                    Text(model.school?.schedule?.name ?? statusLabel)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if model.scheduleSource == "api" {
+                    Menu {
+                        Button("High School") { select("high-school") }
+                        Button("Middle School") { select("middle-school") }
+                    } label: {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            }
+
+            if let period = model.school?.current_period, model.isInClass {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(period.name).font(.title3.weight(.semibold))
+                        Text("Ends at \(period.end)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text(formatTime(model.remainingSeconds))
+                        .font(.system(size: 26, weight: .medium, design: .rounded).monospacedDigit())
+                }
+                ProgressView(value: model.progress)
+                    .tint(.accentColor)
+                if let next = model.school?.next_period {
+                    Label("Next: \(next.name) · \(next.start)", systemImage: "arrow.right")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Label(statusLabel, systemImage: statusIcon)
+                    .font(.title3.weight(.medium))
+                if let next = model.school?.next_period {
+                    Text("Next: \(next.name) at \(next.start)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if let school = model.school, let type = school.schedule?.type {
+                HStack(spacing: 6) {
+                    Text(type.capitalized)
+                    if let reason = school.override_reason, !reason.isEmpty { Text("· \(reason)") }
+                }.font(.caption2).foregroundStyle(.secondary)
+            }
+
+            if let error = model.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.orange)
+            } else if let synced = model.lastSynced {
+                Text("Updated \(synced.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.tertiary)
+            }
+
+            Divider()
+            HStack {
+                Button {
+                    if model.scheduleSource == "manual" { model.updateManualSchedule() }
+                    else { Task { await model.refresh() } }
+                } label: {
+                    if model.isRefreshing { ProgressView().controlSize(.small) }
+                    else { Label("Refresh", systemImage: "arrow.clockwise") }
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Button { showingSettings = true } label: {
+                    Image(systemName: "gearshape")
+                }.buttonStyle(.borderless).help("Settings")
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .padding(16)
+        .frame(width: 310)
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(model: model).frame(width: 390)
+        }
+    }
+
+    private var statusLabel: String {
+        switch model.school?.status {
+        case "before_school": "Before school"
+        case "between_periods": "Passing time"
+        case "done": "School is out"
+        case "no_schedule": "No schedule today"
+        default: model.school == nil ? "Connecting to schedule…" : "Schedule available"
+        }
+    }
+
+    private var statusIcon: String {
+        switch model.school?.status {
+        case "before_school": "sunrise"
+        case "between_periods": "figure.walk"
+        case "done": "sunset"
+        case "no_schedule": "calendar"
+        default: "bell"
+        }
+    }
+
+    private func formatTime(_ seconds: Int?) -> String {
+        guard let seconds else { return "—" }
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    private func select(_ id: String) {
+        model.schoolID = id
+        model.endpointChanged()
+    }
+}
+
+private struct SettingsView: View {
+    @ObservedObject var model: ScheduleModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var endpoint: String
+    @State private var validationMessage: String?
+    @State private var source: String
+    @State private var scheduleName: String
+    @State private var periods: [ManualPeriod]
+
+    init(model: ScheduleModel) {
+        self.model = model
+        _endpoint = State(initialValue: model.apiEndpoint)
+        _source = State(initialValue: model.scheduleSource)
+        _scheduleName = State(initialValue: model.manualScheduleName)
+        _periods = State(initialValue: model.manualPeriods)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Settings").font(.title2.weight(.semibold))
+            Picker("Schedule source", selection: $source) {
+                Text("API").tag("api")
+                Text("Manual").tag("manual")
+            }.pickerStyle(.segmented)
+
+            if source == "api" {
+                Text("Bell Schedule API endpoint").font(.subheadline.weight(.medium))
+                TextField("https://example.com/api/v1/status", text: $endpoint)
+                    .textFieldStyle(.roundedBorder)
+                Text("Use a status endpoint that returns a schedules array. For NPA, the default endpoint includes both schools.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                TextField("Schedule name", text: $scheduleName).textFieldStyle(.roundedBorder)
+                HStack {
+                    Text("Periods").font(.subheadline.weight(.medium))
+                    Spacer()
+                    Button { periods.append(ManualPeriod(name: "Period \(periods.count + 1)")) } label: {
+                        Label("Add", systemImage: "plus")
+                    }.buttonStyle(.borderless)
+                }
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach($periods) { $period in
+                            HStack(spacing: 6) {
+                                TextField("Name", text: $period.name)
+                                    .textFieldStyle(.roundedBorder).frame(minWidth: 88)
+                                TextField("08:15", text: $period.start)
+                                    .textFieldStyle(.roundedBorder).frame(width: 64)
+                                Text("–").foregroundStyle(.secondary)
+                                TextField("09:00", text: $period.end)
+                                    .textFieldStyle(.roundedBorder).frame(width: 64)
+                                Button { periods.removeAll { $0.id == period.id } } label: {
+                                    Image(systemName: "minus.circle")
+                                }.buttonStyle(.borderless).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 230)
+                Text("Use 24-hour HH:MM times. Passing time is inferred between periods.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let validationMessage {
+                Text(validationMessage).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Button("Reset to Default") {
+                    endpoint = AppDefaults.endpoint
+                    model.resetEndpoint()
+                    source = "api"
+                    dismiss()
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+    }
+
+    private func save() {
+        if source == "manual" {
+            guard !periods.isEmpty else {
+                validationMessage = "Add at least one period."
+                return
+            }
+            let sorted = periods.sorted { $0.start < $1.start }
+            for period in sorted {
+                guard validTime(period.start), validTime(period.end), period.start < period.end,
+                      !period.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    validationMessage = "Use a name and valid 24-hour start/end times for each period."
+                    return
+                }
+            }
+            for pair in zip(sorted, sorted.dropFirst()) where pair.0.end > pair.1.start {
+                validationMessage = "Periods can’t overlap. Adjust their times."
+                return
+            }
+            model.manualScheduleName = scheduleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "My Schedule" : scheduleName
+            model.manualPeriods = sorted
+            model.selectSource("manual")
+            dismiss()
+            return
+        }
+        let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              url.host != nil else {
+            validationMessage = "Enter a complete HTTP or HTTPS URL."
+            return
+        }
+        model.apiEndpoint = url.absoluteString
+        model.selectSource("api")
+        dismiss()
+    }
+
+    private func validTime(_ value: String) -> Bool {
+        let parts = value.split(separator: ":")
+        guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return false }
+        return (0...23).contains(hour) && (0...59).contains(minute)
+    }
+}
